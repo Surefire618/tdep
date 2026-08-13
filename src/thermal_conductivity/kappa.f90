@@ -119,6 +119,15 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
             complex(r8), dimension(3) :: v0, v1
             integer :: a1, a2, ia, ib, ic, ix, iy, iz, k, iop, i, ii, j, jj
 
+            ! random phase gauge, controlled by TDEP_GAUGE_SEED
+            complex(r8), dimension(:, :), allocatable :: egv_gauge, gauge_dm
+            complex(r8), dimension(:), allocatable :: gauge_v
+            complex(r8) :: gauge_c
+            character(len=64) :: gauge_env
+            real(r8) :: gauge_ph, gauge_x, gauge_ortho, gauge_res
+            integer :: gauge_seed, gauge_stat, gauge_io, gauge_s, gauge_n, gauge_k
+            integer, dimension(:), allocatable :: gauge_sd
+
             ! Some buffers
             call mem%allocate(buf_grad_dynmat, [dr%n_mode, dr%n_mode, 3], persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%allocate(buf_cm0, [dr%n_mode, dr%n_mode], persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
@@ -139,6 +148,11 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
             ! Dynamical matrix and derivatives
             call fc%dynamicalmatrix(uc, qp%ip(iq), buf_cm0, mem, buf_grad_dynmat, qdirection=[1.0_r8, 0.0_r8, 0.0_r8])
 
+            ! keep D(q), buf_cm0 is reused as an output buffer below
+            call mem%allocate(gauge_dm, [dr%n_mode, dr%n_mode], persistent=.false., &
+                              scalable=.false., file=__FILE__, line=__LINE__)
+            gauge_dm = buf_cm0
+
             ! Flatten gradient of dynamical matrix
             do iz = 1, 3
                 do a1 = 1, uc%na !ise%n_atom
@@ -155,6 +169,63 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
                 end do
             end do
 
+            ! e_s -> exp(i th_s) e_s: same eigenvalues, same eigenbasis, so no
+            ! observable may change. Enabled by TDEP_GAUGE_SEED.
+            call mem%allocate(egv_gauge, [dr%n_mode, dr%n_mode], persistent=.false., &
+                              scalable=.false., file=__FILE__, line=__LINE__)
+            egv_gauge = dr%iq(iq)%egv
+            call get_environment_variable('TDEP_GAUGE_SEED', gauge_env, status=gauge_stat)
+            if (gauge_stat .eq. 0 .and. len_trim(gauge_env) .gt. 0) then
+                read (gauge_env, *, iostat=gauge_io) gauge_seed
+                if (gauge_io .ne. 0) then
+                    if (mw%talk) write (*, "(1X,A,A)") &
+                        'WARNING: TDEP_GAUGE_SEED is not an integer, no phase applied: ', &
+                        trim(gauge_env)
+                else
+                    ! One phase per mode and per q-point. The first draws after
+                    ! random_seed are correlated for nearby seeds, so discard a few.
+                    call random_seed(size=gauge_n)
+                    call mem%allocate(gauge_sd, gauge_n, persistent=.false., &
+                                      scalable=.false., file=__FILE__, line=__LINE__)
+                    gauge_sd = gauge_seed*1000003 + iq
+                    call random_seed(put=gauge_sd)
+                    call mem%deallocate(gauge_sd, persistent=.false., &
+                                        scalable=.false., file=__FILE__, line=__LINE__)
+                    do gauge_k = 1, 32
+                        call random_number(gauge_x)
+                    end do
+
+                    do gauge_s = 1, dr%n_mode
+                        call random_number(gauge_x)
+                        gauge_ph = lo_twopi*gauge_x
+                        egv_gauge(:, gauge_s) = egv_gauge(:, gauge_s) &
+                                                *cmplx(cos(gauge_ph), sin(gauge_ph), r8)
+                    end do
+
+                    ! Sanity check: make sure the eigenvector remain valid for the same
+                    ! eigenvalue and orthogonal after random phase
+                    call mem%allocate(gauge_v, dr%n_mode, persistent=.false., &
+                                      scalable=.false., file=__FILE__, line=__LINE__)
+                    gauge_ortho = 0.0_r8
+                    gauge_res = 0.0_r8
+                    do i = 1, dr%n_mode
+                        do j = 1, dr%n_mode
+                            gauge_c = dot_product(egv_gauge(:, i), egv_gauge(:, j))
+                            if (i .eq. j) gauge_c = gauge_c - 1.0_r8
+                            gauge_ortho = max(gauge_ortho, abs(gauge_c))
+                        end do
+                        gauge_v = matmul(gauge_dm, egv_gauge(:, i)) &
+                                  - dr%iq(iq)%omega(i)**2*egv_gauge(:, i)
+                        gauge_res = max(gauge_res, maxval(abs(gauge_v)))
+                    end do
+                    call mem%deallocate(gauge_v, persistent=.false., &
+                                        scalable=.false., file=__FILE__, line=__LINE__)
+                    if (mw%talk) write (*, "(1X,A,I5,A,E10.3,A,E10.3)") &
+                        'gauge check iq', iq, '  |E^dag E - I|', gauge_ortho, &
+                        '  |D e - w^2 e|', gauge_res
+                end if
+            end if
+
             ! Average over all operations
             kronegv = 0.0_r8
             do k = 1, qp%ip(iq)%n_invariant_operation
@@ -162,10 +233,10 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
                 ! Rotate eigenvectors
                 call lo_eigenvector_transformation_matrix(buf_cm0, uc%rcart, qp%ip(iq)%r, uc%sym%op(abs(iop)))
                 if (iop .lt. 0) then
-                    call lo_gemm(buf_cm0, dr%iq(iq)%egv, buf_egw)
+                    call lo_gemm(buf_cm0, egv_gauge, buf_egw)
                     buf_egw = conjg(buf_egw)
                 else
-                    call lo_gemm(buf_cm0, dr%iq(iq)%egv, buf_egw)
+                    call lo_gemm(buf_cm0, egv_gauge, buf_egw)
                 end if
 
                 do i = 1, dr%n_mode
@@ -216,6 +287,19 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
             end do
             end do
 
+            ! the off diagonal velocity as this build stores it
+            if (mw%talk) then
+                open (unit=97, file='outfile.velocity_offdiagonal', &
+                      status='unknown', position='append', action='write')
+                write (97, "(A,I8,I8)") 'IQ', iq, dr%n_mode
+                do i = 1, dr%n_mode
+                do j = 1, dr%n_mode
+                    write (97, "(2(1X,I4),6(1X,E24.16))") i, j, buf_vel(:, i, j)
+                end do
+                end do
+                close (97)
+            end if
+
             ! Be very careful with degeneracies. Will give very wrong contribution
             ! to thermal transport if not taken care of properly, I'm pretty sure.
             ! Feels like there could be significant double-counting otherwise.
@@ -243,6 +327,8 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
             call mem%deallocate(buf_cm0, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%deallocate(buf_cm1, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%deallocate(buf_cm2, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
+            call mem%deallocate(egv_gauge, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
+            call mem%deallocate(gauge_dm, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%deallocate(buf_egv, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%deallocate(buf_egw, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
             call mem%deallocate(kronegv, persistent=.false., scalable=.false., file=__FILE__, line=__LINE__)
