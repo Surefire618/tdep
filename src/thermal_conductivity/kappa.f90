@@ -178,10 +178,15 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
             if (gauge_stat .eq. 0 .and. len_trim(gauge_env) .gt. 0) then
                 read (gauge_env, *, iostat=gauge_io) gauge_seed
                 if (gauge_io .ne. 0) then
-                    if (mw%talk) write (*, "(1X,A,A)") &
+                    if (mw%talk .and. iq .le. mw%n) write (*, "(1X,A,A)") &
                         'WARNING: TDEP_GAUGE_SEED is not an integer, no phase applied: ', &
                         trim(gauge_env)
                 else
+                    ! iq <= mw%n holds for exactly one q-point per rank, so this
+                    ! announces the seed once rather than once per q-point.
+                    if (mw%talk .and. iq .le. mw%n) write (*, "(1X,A,I0)") &
+                        'Random phase injection enabled, TDEP_GAUGE_SEED = ', gauge_seed
+
                     ! One phase per mode and per q-point. The first draws after
                     ! random_seed are correlated for nearby seeds, so discard a few.
                     call random_seed(size=gauge_n)
@@ -220,9 +225,12 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
                     end do
                     call mem%deallocate(gauge_v, persistent=.false., &
                                         scalable=.false., file=__FILE__, line=__LINE__)
-                    if (mw%talk) write (*, "(1X,A,I5,A,E10.3,A,E10.3)") &
-                        'gauge check iq', iq, '  |E^dag E - I|', gauge_ortho, &
-                        '  |D e - w^2 e|', gauge_res
+                    if (gauge_ortho .gt. 1E-10_r8 .or. &
+                        gauge_res .gt. 1E-10_r8*maxval(dr%iq(iq)%omega**2)) then
+                        write (*, "(1X,A,I5,A,E10.3,A,E10.3)") &
+                            'WARNING: random phase broke the eigenvectors at iq', iq, &
+                            '  |E^dag E - I|', gauge_ortho, '  |D e - w^2 e|', gauge_res
+                    end if
                 end if
             end if
 
@@ -284,6 +292,13 @@ subroutine get_kappa_offdiag(dr, qp, uc, fc, temperature, classical, mem, mw, ka
                 ! kappa_offdiag depend on the arbitrary phases of the eigenvectors
                 ! returned by zheev.
                 buf_vel(:, i, j) = cv0
+                ! To recover the original bug, comment out the line above and
+                ! uncomment the line below. Dropping the imaginary part here is
+                ! all it takes; buf_vel can stay complex, its imaginary part just
+                ! becomes zero, and real(lo_outerproduct(v1, v1), r8) further down
+                ! then reduces to Re v^a Re v^b, which is what the original code
+                ! accumulated. kappa_offdiag then depends on TDEP_GAUGE_SEED.
+                ! buf_vel(:, i, j) = real(cv0, r8)
             end do
             end do
 
